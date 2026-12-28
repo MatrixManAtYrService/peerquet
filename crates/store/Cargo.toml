@@ -1,0 +1,18 @@
+[package]
+name = "peerquet-store"
+description = "An object_store over byte-range sources, with read accounting"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+futures.workspace = true
+object_store.workspace = true
+
+[dev-dependencies]
+datafusion.workspace = true
+tokio = { workspace = true, features = ["rt", "macros"] }
+url = "2"

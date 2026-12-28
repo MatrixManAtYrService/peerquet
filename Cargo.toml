@@ -1,0 +1,32 @@
+[workspace]
+resolver = "2"
+members = ["crates/core", "crates/store", "crates/web", "crates/cli", "xtask"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+peerquet-core = { path = "crates/core" }
+peerquet-store = { path = "crates/store" }
+anyhow = "1"
+async-trait = "0.1"
+bytes = "1"
+chrono = { version = "0.4", default-features = false }
+datafusion = { version = "56.1", default-features = false, features = ["parquet", "sql", "datetime_expressions", "string_expressions", "nested_expressions"] }
+futures = "0.3"
+# The codecs Parquet files are written with. (DataFusion's own "compression"
+# feature also pulls in lzma and bzip2, which are C and don't build for wasm.)
+parquet = { version = "60", default-features = false, features = ["zstd", "snap", "lz4"] }
+object_store = { version = "0.14", default-features = false }
+sha2 = "0.10"
+tokio = { version = "1", default-features = false }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+# wasm-bindgen warns that this hides the module's feature section; keeping it
+# (strip = "debuginfo") keeps the symbol names too and doubles the download.
+strip = true

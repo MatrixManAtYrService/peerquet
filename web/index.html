@@ -1,0 +1,58 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>peerquet</title>
+<style>
+  body { font: 14px/1.4 system-ui, sans-serif; max-width: 60rem; margin: 2rem auto; padding: 0 1rem; }
+  textarea { width: 100%; height: 6rem; font: 13px ui-monospace, monospace; box-sizing: border-box; }
+  #file { position: relative; height: 18px; background: #ddd; margin: .5rem 0; }
+  #file i { position: absolute; top: 0; bottom: 0; background: #2a7; min-width: 1px; }
+  table { border-collapse: collapse; margin-top: 1rem; }
+  td, th { border: 1px solid #ccc; padding: 2px 8px; text-align: right; }
+  #status { color: #555; }
+</style>
+<h1>peerquet</h1>
+<p>DataFusion in the browser, reading <code>data/events.parquet</code> by byte range.</p>
+<textarea id="sql">select tid, min(seeders) lo, max(seeders) hi, count(*) n
+from events where tid between 500 and 502 group by tid order by tid</textarea>
+<p><button id="run" disabled>Run</button> <span id="status">Loading the engine…</span></p>
+<div id="file" title="The file, start to end; green is what has been read."></div>
+<div id="out"></div>
+<script type="module">
+  import init, { Engine } from './pkg/peerquet.js';
+  const $ = id => document.getElementById(id);
+  await init({ module_or_path: new URL('./pkg/peerquet_bg.wasm', import.meta.url) });
+  const engine = new Engine(new URL('data/', location.href).href);
+  let bytes = 0, reads = 0, fileLen = 0;
+  engine.onRead((path, start, end, len) => {
+    bytes += end - start; reads++; fileLen = len;
+    const bar = document.createElement('i');
+    bar.style.left = 100 * start / len + '%';
+    bar.style.width = 100 * (end - start) / len + '%';
+    $('file').append(bar);
+  });
+  await engine.registerParquet('events', 'events.parquet');
+
+  async function run() {
+    bytes = 0; reads = 0; $('file').replaceChildren(); $('out').replaceChildren();
+    $('status').textContent = 'Running…';
+    const t0 = performance.now();
+    let rows;
+    try { rows = JSON.parse(await engine.query($('sql').value)); }
+    catch (e) { $('status').textContent = 'Error: ' + e.message; window.result = { error: e.message }; return; }
+    const ms = Math.round(performance.now() - t0);
+    window.result = { rows, bytes, reads, fileLen, ms };
+    $('status').textContent = `${rows.length} rows in ${ms} ms; read ${bytes.toLocaleString()} bytes in ${reads} requests` +
+      (fileLen ? ` of a ${fileLen.toLocaleString()}-byte file (${(100 * bytes / fileLen).toFixed(1)}%)` : '');
+    if (!rows.length) return;
+    const table = document.createElement('table'), cols = Object.keys(rows[0]);
+    table.insertRow().innerHTML = cols.map(c => `<th>${c}</th>`).join('');
+    for (const r of rows.slice(0, 200)) {
+      const tr = table.insertRow();
+      for (const c of cols) tr.insertCell().textContent = r[c];
+    }
+    $('out').append(table);
+  }
+  $('run').onclick = run;
+  $('run').disabled = false;
+  run();
+</script>

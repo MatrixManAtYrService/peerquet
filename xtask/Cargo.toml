@@ -1,0 +1,14 @@
+[package]
+name = "xtask"
+description = "The dev commands: cargo xtask <name>"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+datafusion.workspace = true
+parquet.workspace = true
+tokio = { workspace = true, features = ["rt", "macros"] }
+wasm-bindgen-cli-support = "0.2"
