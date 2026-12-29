@@ -2,6 +2,7 @@
 
 pub mod link;
 pub mod pointer;
+pub mod probe;
 pub mod publish;
 pub mod seed;
 pub mod tracker;

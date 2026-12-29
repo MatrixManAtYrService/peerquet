@@ -68,6 +68,28 @@ enum Cmd {
         #[arg(long, default_value_t = 200)]
         max_peers: usize,
     },
+    /// Find out whether a snapshot can be had from peers, as a browser
+    /// would have it: over WebRTC, with no HTTP. Reads its manifest and a
+    /// sample of blocks, and fails if any could not be had.
+    Probe {
+        /// A pointer file, or a snapshot's id (64 hex digits).
+        snapshot: String,
+        /// Where to find peers (a WebTorrent tracker's ws: or wss: URL).
+        /// Repeatable. Needed with an id; with a pointer file, these are
+        /// used in place of the pointer's own.
+        #[arg(long = "tracker")]
+        trackers: Vec<String>,
+        /// How many blocks to read, spread across the snapshot.
+        #[arg(long, default_value_t = 8)]
+        blocks: u32,
+        /// Seconds to wait for the manifest, and then for each block.
+        #[arg(long, default_value_t = 30)]
+        patience: u64,
+        #[arg(long, default_value_t = 0)]
+        udp_port: u16,
+        #[arg(long = "public")]
+        public: Vec<std::net::IpAddr>,
+    },
     /// Write the pointer to a folder's current snapshot: what a page is given.
     Pointer {
         /// A folder `peerquet manifest` has described.
@@ -165,6 +187,55 @@ async fn main() -> Result<()> {
                 max_peers,
             };
             peerquet_cli::seed::seed(options).await?;
+        }
+        Cmd::Probe {
+            snapshot,
+            trackers,
+            blocks,
+            patience,
+            udp_port,
+            public,
+        } => {
+            let (id, named) = match peerquet_store::verified::parse_id(&snapshot) {
+                Some(id) => (id, Vec::new()),
+                None => {
+                    let text = std::fs::read_to_string(&snapshot)
+                        .map_err(|e| anyhow::anyhow!("{snapshot}: {e}"))?;
+                    let pointer = peerquet_core::pointer::Pointer::from_json(&text)
+                        .map_err(|e| anyhow::anyhow!("{snapshot}: {e}"))?;
+                    (pointer.id, pointer.trackers)
+                }
+            };
+            let trackers = if trackers.is_empty() { named } else { trackers };
+            if !trackers.iter().any(|t| t.starts_with("ws")) {
+                anyhow::bail!("give a tracker's ws: or wss: address with --tracker");
+            }
+            let report = peerquet_cli::probe::probe(peerquet_cli::probe::Options {
+                id,
+                trackers,
+                udp_port,
+                public,
+                blocks,
+                patience: std::time::Duration::from_secs(patience),
+            })
+            .await?;
+            println!(
+                "manifest from a peer in {:.1} s: {} files, {} blocks",
+                report.manifest.as_secs_f64(),
+                report.files,
+                report.blocks
+            );
+            println!(
+                "read {} of {} sampled blocks ({} bytes) from {} peers in {:.1} s",
+                report.read,
+                report.sampled,
+                report.bytes,
+                report.peers,
+                report.elapsed.as_secs_f64()
+            );
+            if report.read < report.sampled {
+                anyhow::bail!("not every block could be had");
+            }
         }
         Cmd::Keygen { file } => println!("{}", peerquet_cli::pointer::keygen(&file)?),
         Cmd::Tracker { listen } => {

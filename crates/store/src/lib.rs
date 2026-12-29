@@ -18,6 +18,7 @@ use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use futures::future::BoxFuture;
 use futures::stream::{self, BoxStream, StreamExt};
+use object_store::ObjectStoreExt;
 use object_store::path::Path;
 use object_store::{
     Attributes, CopyOptions, Error, GetOptions, GetResult, GetResultPayload, ListResult,
@@ -125,8 +126,44 @@ impl fmt::Display for RangeStore {
     }
 }
 
+/// Reads asked for together are merged into one when no more than this lies
+/// between them: two blocks. (The usual default is a mebibyte, which suits
+/// a server that is slow to answer and turns "these few pages" into most of
+/// a file. Here a read is paid for by the block, wherever it comes from.)
+const MERGE_GAP: u64 = 32 * 1024;
+
 #[async_trait]
 impl ObjectStore for RangeStore {
+    async fn get_ranges(&self, location: &Path, ranges: &[Range<u64>]) -> Result<Vec<Bytes>> {
+        let mut order: Vec<usize> = (0..ranges.len()).collect();
+        order.sort_by_key(|i| ranges[*i].start);
+        let mut merged: Vec<Range<u64>> = Vec::new();
+        for i in &order {
+            let range = &ranges[*i];
+            match merged.last_mut() {
+                Some(last) if range.start <= last.end + MERGE_GAP => {
+                    last.end = last.end.max(range.end)
+                }
+                _ => merged.push(range.clone()),
+            }
+        }
+        let fetched = futures::future::try_join_all(
+            merged
+                .iter()
+                .map(|range| self.get_range(location, range.clone())),
+        )
+        .await?;
+        Ok(ranges
+            .iter()
+            .map(|range| {
+                let at = merged.partition_point(|m| m.end < range.end);
+                let at = at.min(merged.len() - 1);
+                let offset = (range.start - merged[at].start) as usize;
+                fetched[at].slice(offset..offset + (range.end - range.start) as usize)
+            })
+            .collect())
+    }
+
     async fn get_opts(&self, location: &Path, options: GetOptions) -> Result<GetResult> {
         let len = self.len(location).await?;
         let meta = Self::meta(location, len);

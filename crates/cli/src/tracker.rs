@@ -116,6 +116,30 @@ impl Tracker {
         joined: &mut HashSet<(String, String)>,
     ) {
         let text = |key: &str| message.get(key).and_then(Value::as_str);
+        if std::env::var_os("PEERQUET_TRACE").is_some() {
+            // One line per message, for working out why peers don't meet.
+            let hex = |key: &str| -> String {
+                let bytes = text(key).unwrap_or("").chars().map(|c| c as u32);
+                bytes.map(|b| format!("{b:02x}")).collect()
+            };
+            eprintln!(
+                "tracker: {} swarm {} peer {} event {} offers {} answer-to {} keys {:?}",
+                text("action").unwrap_or("?"),
+                hex("info_hash"),
+                hex("peer_id"),
+                text("event").unwrap_or("-"),
+                message
+                    .get("offers")
+                    .and_then(Value::as_array)
+                    .map_or(0, Vec::len),
+                if message.get("answer").is_some() {
+                    hex("to_peer_id")
+                } else {
+                    "-".into()
+                },
+                message.as_object().map(|o| o.keys().collect::<Vec<_>>()),
+            );
+        }
         let (Some("announce"), Some(info_hash), Some(peer_id)) =
             (text("action"), text("info_hash"), text("peer_id"))
         else {

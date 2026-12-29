@@ -803,7 +803,15 @@ impl Node {
     }
 
     fn on_handshake(&mut self, key: PeerKey, hello: Handshake) {
-        if hello.info_hash != self.info_hash() || hello.peer_id == self.cfg.peer_id {
+        // libtorrent names no swarm (twenty zero bytes) in the first
+        // handshake it sends to an address when the torrent is v2 only: it
+        // takes the peer for a v1 one until it has heard otherwise, and
+        // there is no v1 hash to send. The connection was arranged for this
+        // swarm, and what comes over it is checked against the manifest
+        // whatever the peer calls itself, so that is let through.
+        let unnamed = hello.info_hash == [0; 20];
+        let other_swarm = !unnamed && hello.info_hash != self.info_hash();
+        if other_swarm || hello.peer_id == self.cfg.peer_id {
             return self.drop_peer(key, true);
         }
         // Two nodes can connect to each other at the same moment and end up

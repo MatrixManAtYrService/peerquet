@@ -20,6 +20,7 @@ const OFFER_LIFE = 30_000;   // an offer nobody answers is abandoned after this
 const FEW_PEERS = 3;         // below this, announce more often
 const EAGER_INTERVAL = 15_000;
 const GATHER_LIMIT = 3_000;  // send an offer with the candidates found by then
+const LEAVE_GRACE = 300;    // between closing a peer's channel and its connection
 const CHUNK = 64 * 1024;     // the largest message every browser's data channel takes
 
 export function startSwarm(opts, on) {
@@ -77,7 +78,8 @@ export function startSwarm(opts, on) {
     const channel = pc.createDataChannel('peerquet');
     await pc.setLocalDescription(await pc.createOffer());
     await gathered(pc);
-    const id = Array.from(crypto.getRandomValues(new Uint8Array(20)), b => b.toString(16).padStart(2, '0')).join('');
+    // Twenty characters: libtorrent takes an offer with no other.
+    const id = Array.from(crypto.getRandomValues(new Uint8Array(10)), b => b.toString(16).padStart(2, '0')).join('');
     const timer = setTimeout(() => { offers.delete(id); pc.close(); }, OFFER_LIFE);
     offers.set(id, { pc, channel, timer });
     return { offer_id: id, offer: { type: 'offer', sdp: pc.localDescription.sdp } };
@@ -172,6 +174,9 @@ export function startSwarm(opts, on) {
       if (openIds.get(peer.remoteId) === key) openIds.delete(peer.remoteId);
       try { peer.pc.close(); } catch {}
     },
+    // Leaves, and says so: the trackers are told, and each peer sees its
+    // data channel close, so that none is left waiting on a peer that has
+    // gone without a word.
     stop() {
       stopped = true;
       clearInterval(ticker);
@@ -180,9 +185,16 @@ export function startSwarm(opts, on) {
         say(tracker, { event: 'stopped' });
         if (tracker.socket) tracker.socket.close();
       }
-      for (const { pc } of peers.values()) pc.close();
+      const leaving = [...peers.entries()];
       for (const { pc, timer } of offers.values()) { clearTimeout(timer); pc.close(); }
       peers.clear(); offers.clear(); openIds.clear();
+      for (const [key, peer] of leaving) {
+        // The channel first, and the connection a moment later: closing
+        // the connection at once can cut the channel's goodbye off.
+        try { peer.channel.close(); } catch {}
+        setTimeout(() => { try { peer.pc.close(); } catch {} }, LEAVE_GRACE);
+        if (peer.open) on.close(key);
+      }
     },
     stats() {
       return { open: [...peers.values()].filter(p => p.open).length, connecting: peers.size + offers.size, tracker: trackers.some(up), trackers: trackers.filter(up).length };

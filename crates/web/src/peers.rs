@@ -18,7 +18,7 @@ extern "C" {
 /// The object js/peers.js returns, once it has. The session is given its
 /// transport before the swarm is started (the swarm's callbacks need the
 /// session), so the transport finds the swarm through this.
-type Handle = Arc<Mutex<Option<Js<JsValue>>>>;
+pub type Handle = Arc<Mutex<Option<Js<JsValue>>>>;
 
 pub struct JsTransport(Handle);
 

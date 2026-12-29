@@ -106,6 +106,25 @@ async fn a_reader_gets_a_folder_from_a_seeder_it_found_through_a_tracker() {
     // The seeder kept almost none of it in memory.
     assert!(watched.with(|node| node.blocks_in_memory()) <= 1024);
 
+    // A probe of the same swarm finds everything but the altered file.
+    let probing = |blocks| peerquet_cli::probe::Options {
+        id: published.id,
+        trackers: vec![tracker.clone()],
+        udp_port: 0,
+        public: vec![],
+        blocks,
+        patience: Duration::from_secs(5),
+    };
+    let report = peerquet_cli::probe::probe(probing(6)).await.unwrap();
+    assert_eq!((report.files, report.sampled), (3, 6));
+    assert!(report.peers >= 1);
+    // Six evenly spaced blocks all fall in the big file.
+    assert_eq!(report.read, 6);
+    let report = peerquet_cli::probe::probe(probing(u32::MAX)).await.unwrap();
+    assert_eq!(report.sampled, report.blocks);
+    // The altered file's four blocks are the ones that can't be had.
+    assert_eq!(report.read, report.blocks - 4);
+
     reader.set_patience(3_000);
     let stale = within(reader.read("stale.bin", 0..10)).await.unwrap();
     assert!(stale.unwrap_err().contains("stale.bin"));

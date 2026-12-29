@@ -22,18 +22,24 @@
 //! from peers. `readPointer` turns a pointer file into these options. Either way, what has been read is kept in the browser's
 //! storage, so after a reload it is neither fetched again nor lost to peers.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
+use bytes::Bytes;
 use datafusion::arrow::json::ArrayWriter;
 use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::prelude::*;
+use futures::FutureExt;
+use futures::future::BoxFuture;
 use js_sys::{Function, Reflect};
-use peerquet_core::manifest::Layout;
+use peerquet_core::manifest::{Layout, Manifest, describe};
+use peerquet_core::merkle::Hash;
 use peerquet_store::fallback::FallbackSource;
 use peerquet_store::swarm::SwarmSource;
-use peerquet_store::verified::{VerifiedSource, parse_id};
-use peerquet_store::{RangeSource, RangeStore};
+use peerquet_store::verified::{VerifiedSource, hashes_path, parse_id};
+use peerquet_store::{RangeSource, RangeStore, SourceError};
 use peerquet_swarm::{Config, Event, Node, Session};
 use wasm_bindgen::prelude::*;
 
@@ -46,7 +52,7 @@ const MEMORY: usize = 4096;
 
 /// The scheme and host the store is registered under; tables are
 /// `peerquet://data/<path>`.
-const ROOT: &str = "peerquet://data";
+pub const ROOT: &str = "peerquet://data";
 
 fn js_err(e: impl std::fmt::Display) -> JsError {
     JsError::new(&e.to_string())
@@ -91,15 +97,84 @@ struct Counts {
     served: u64,
 }
 
+fn option(options: &JsValue, key: &str) -> Option<JsValue> {
+    Reflect::get(options, &key.into())
+        .ok()
+        .filter(|v| !v.is_undefined() && !v.is_null())
+}
+
+fn text(options: &JsValue, key: &str) -> Option<String> {
+    option(options, key).and_then(|v| v.as_string())
+}
+
+/// An option that may be given once under `one` or as an array under `many`.
+fn list(options: &JsValue, one: &str, many: &str) -> Vec<String> {
+    let many = option(options, many).map(|v| js_sys::Array::from(&v));
+    let many = many
+        .iter()
+        .flat_map(|a| a.iter())
+        .filter_map(|v| v.as_string());
+    text(options, one).into_iter().chain(many).collect()
+}
+
+/// Files held in memory, as a source: what `Engine::publish` reads from.
+#[derive(Debug)]
+struct Memory(HashMap<String, Bytes>);
+
+impl RangeSource for Memory {
+    fn len(&self, path: &str) -> BoxFuture<'static, Result<Option<u64>, SourceError>> {
+        let len = self.0.get(path).map(|data| data.len() as u64);
+        async move { Ok(len) }.boxed()
+    }
+
+    fn read(
+        &self,
+        path: &str,
+        range: std::ops::Range<u64>,
+    ) -> BoxFuture<'static, Result<Bytes, SourceError>> {
+        let data = self.0.get(path).cloned();
+        async move {
+            let data = data.ok_or("no such file")?;
+            Ok(data.slice(range.start as usize..range.end as usize))
+        }
+        .boxed()
+    }
+}
+
+/// What it takes to join the swarm, kept so that it can be joined, left
+/// and joined again.
+struct Link {
+    handle: peers::Handle,
+    trackers: Vec<String>,
+    info_hash: [u8; 20],
+    peer_id: [u8; 20],
+    ice: Js<JsValue>,
+}
+
+impl Link {
+    fn start(&self, session: &Session) -> peers::Swarm {
+        peers::Swarm::start(
+            session.clone(),
+            self.handle.clone(),
+            &self.trackers,
+            self.info_hash,
+            self.peer_id,
+            &self.ice.0,
+        )
+    }
+}
+
 #[wasm_bindgen]
 pub struct Engine {
+    id: Hash,
     ctx: SessionContext,
     on_read: Callback,
     on_block: Callback,
     files: Vec<(String, u64, u32)>,
     session: Session,
     counts: Arc<Mutex<Counts>>,
-    swarm: Option<peers::Swarm>,
+    swarm: RefCell<Option<peers::Swarm>>,
+    link: Link,
     // After the swarm, so peers are gone before the database closes.
     store: Option<cache::Store>,
 }
@@ -193,148 +268,107 @@ impl Engine {
     /// and otherwise when a peer has supplied it.
     pub async fn open(options: JsValue) -> Result<Engine, JsError> {
         console_error_panic_hook::set_once();
-        let option = |key: &str| {
-            Reflect::get(&options, &key.into())
-                .ok()
-                .filter(|v| !v.is_undefined() && !v.is_null())
-        };
-        let text = |key: &str| option(key).and_then(|v| v.as_string());
-        let id = text("id")
+        let id = text(&options, "id")
             .and_then(|id| parse_id(&id))
             .ok_or_else(|| JsError::new("the manifest id is not 64 hex digits"))?;
-        let list = |one: &str, many: &str| -> Vec<String> {
-            let many = option(many).map(|v| js_sys::Array::from(&v));
-            let many = many
-                .iter()
-                .flat_map(|a| a.iter())
-                .filter_map(|v| v.as_string());
-            text(one).into_iter().chain(many).collect()
-        };
-        let (bases, trackers) = (list("base", "bases"), list("tracker", "trackers"));
+        let bases = list(&options, "base", "bases");
+        let trackers = list(&options, "tracker", "trackers");
         if bases.is_empty() && trackers.is_empty() {
             return Err(JsError::new("neither a base URL nor a tracker was given"));
         }
-
-        let mut peer_id = *b"-PQ0001-000000000000";
-        getrandom::fill(&mut peer_id[8..]).map_err(js_err)?;
-        let (transport, handle) = peers::Swarm::transport();
-        let store = match option("cache") {
-            Some(off) if off.is_falsy() => None,
-            name => {
-                let name = name.and_then(|n| n.as_string());
-                cache::Store::open(name.as_deref().unwrap_or("peerquet"))
-                    .await
-                    .ok()
-            }
-        };
-        let mut config = Config::new(peer_id);
-        config.cache = store.as_ref().map(|_| MEMORY);
-        let node = Node::new(id, config);
-        let info_hash = node.info_hash();
-        let session = match &store {
-            Some(store) => Session::with_cache(node, Box::new(transport), store.cache()),
-            None => Session::new(node, Box::new(transport)),
-        };
-        if let Some(store) = &store {
-            store.attach(&session);
-        }
-        // A manifest from the cache is checked against the id like any other.
-        let kept = match &store {
-            Some(store) => store.manifest(&id).await,
-            None => None,
-        };
-        let kept = kept.filter(|encoded| session.set_manifest(encoded.clone()).is_ok());
-        let counts: Arc<Mutex<Counts>> = Arc::default();
-        let on_block = Callback::default();
-        let layout_cell: Arc<OnceLock<Arc<Layout>>> = Arc::default();
-        watch(
-            &session,
-            counts.clone(),
-            on_block.clone(),
-            layout_cell.clone(),
-        );
-        let swarm = (!trackers.is_empty()).then(|| {
-            let ice = option("iceServers").unwrap_or(JsValue::UNDEFINED);
-            peers::Swarm::start(session.clone(), handle, &trackers, info_hash, peer_id, &ice)
-        });
-
         let mirrors: Vec<Arc<dyn RangeSource>> = bases
             .into_iter()
             .map(|base| Arc::new(fetch::FetchSource::new(base)) as _)
             .collect();
-        let source = match mirrors.is_empty() {
-            false => {
-                let fetch = Arc::new(FallbackSource::new(mirrors));
-                let http = match &kept {
-                    Some(encoded) => {
-                        VerifiedSource::with_manifest(fetch, id, encoded.clone().into())
-                    }
-                    None => VerifiedSource::open(fetch, id).await,
-                };
-                SwarmSource::with_http(session.clone(), Arc::new(http.map_err(js_err)?))
-                    .map_err(js_err)?
-            }
-            true => {
-                session.ready().await.map_err(js_err)?;
-                SwarmSource::new(session.clone())
-            }
-        };
-        let layout = session.layout().expect("the manifest is known by now");
-        let _ = layout_cell.set(layout.clone());
-        if let Some(store) = &store {
-            if kept.is_none()
-                && let Some(encoded) = session.with(|node| node.manifest().cloned())
-            {
-                store.put_manifest(&id, &encoded).await;
-            }
-            session.cached(&store.held().await);
-        }
-        let files = layout
-            .files
-            .iter()
-            .map(|f| (f.path.clone(), f.length, f.first))
-            .collect();
-        let on_read = Callback::default();
-        let observer = on_read.clone();
-        let ranges = RangeStore::new(Arc::new(source)).with_observer(Arc::new(move |e| {
-            let listeners = listeners(&observer);
-            if listeners.is_empty() {
-                return;
-            }
-            let args = js_sys::Array::of4(
-                &JsValue::from_str(&e.path),
-                &JsValue::from_f64(e.range.start as f64),
-                &JsValue::from_f64(e.range.end as f64),
-                &JsValue::from_f64(e.file_len as f64),
-            );
-            for f in listeners {
-                let _ = f.apply(&JsValue::NULL, &args);
-            }
-        }));
-        // No threads and no disk in a browser tab.
-        let runtime = RuntimeEnvBuilder::new()
-            .with_disk_manager_builder(
-                DiskManagerBuilder::default().with_mode(DiskManagerMode::Disabled),
-            )
-            .build_arc()
-            .map_err(js_err)?;
-        let ctx = SessionContext::new_with_config_rt(
-            SessionConfig::new().with_target_partitions(1),
-            runtime,
-        );
-        ctx.register_object_store(&url::Url::parse(ROOT).unwrap(), Arc::new(ranges));
-        Ok(Engine {
-            ctx,
-            on_read,
-            on_block,
-            files,
-            session,
-            counts,
-            swarm,
-            store,
-        })
+        Engine::start(id, mirrors, None, trackers, &options).await
     }
 
+    /// Makes a snapshot of files this page has in memory and opens it:
+    /// `files` is an array of `[path, Uint8Array]`. The engine holds every
+    /// block, keeps them in the cache, and serves them to peers found
+    /// through `options.trackers` for as long as it lives. `options` are
+    /// `open`'s, less `id` and `bases`, and `name` (the snapshot's).
+    /// [`Engine::id`] is what readers need.
+    pub async fn publish(options: JsValue, files: js_sys::Array) -> Result<Engine, JsError> {
+        console_error_panic_hook::set_once();
+        let mut manifest = Manifest {
+            name: text(&options, "name").unwrap_or_else(|| "snapshot".into()),
+            files: Default::default(),
+        };
+        let mut held: HashMap<String, Bytes> = HashMap::new();
+        for file in files.iter() {
+            let pair = js_sys::Array::from(&file);
+            let path = pair
+                .get(0)
+                .as_string()
+                .ok_or_else(|| JsError::new("a file needs a path"))?;
+            let data = pair
+                .get(1)
+                .dyn_into::<js_sys::Uint8Array>()
+                .map_err(|_| JsError::new("a file's contents must be a Uint8Array"))?
+                .to_vec();
+            let (entry, leaves) = describe(&data);
+            if let Some(root) = &entry.root {
+                held.insert(hashes_path(root), leaves.into());
+            }
+            held.insert(path.clone(), data.into());
+            manifest.files.insert(path, entry);
+        }
+        let paths: Vec<String> = manifest.files.keys().cloned().collect();
+        let encoded = manifest.encode();
+        let id = Manifest::id_of(&encoded);
+        let memory: Arc<dyn RangeSource> = Arc::new(Memory(held));
+        let trackers = list(&options, "tracker", "trackers");
+        let engine = Engine::start(id, vec![memory], Some(encoded), trackers, &options).await?;
+        // Read through the engine, each block becomes one it holds.
+        for path in paths {
+            engine.read(path).await?;
+        }
+        Ok(engine)
+    }
+
+    /// Starts looking for peers and serving them, if that is not already
+    /// going on. False if the engine was given no tracker to find them by.
+    pub fn connect(&self) -> bool {
+        if self.link.trackers.is_empty() {
+            return false;
+        }
+        let mut swarm = self.swarm.borrow_mut();
+        if swarm.is_none() {
+            *swarm = Some(self.link.start(&self.session));
+        }
+        true
+    }
+
+    /// Leaves the swarm: tells the trackers, and closes every peer's
+    /// connection so that none is left waiting on this one. Reads go on
+    /// from HTTP and the cache. Worth calling before the page goes away.
+    pub fn disconnect(&self) {
+        self.swarm.borrow_mut().take();
+    }
+
+    /// Whether peers are being looked for and served.
+    pub fn connected(&self) -> bool {
+        self.swarm.borrow().is_some()
+    }
+
+    /// The snapshot's manifest id, 64 hex digits.
+    pub fn id(&self) -> String {
+        peerquet_store::verified::hex(&self.id)
+    }
+
+    /// A whole file of the snapshot.
+    pub async fn read(&self, path: String) -> Result<Vec<u8>, JsError> {
+        use object_store::ObjectStoreExt;
+        let url =
+            datafusion::execution::object_store::ObjectStoreUrl::parse(ROOT).map_err(js_err)?;
+        let store = self.ctx.runtime_env().object_store(&url).map_err(js_err)?;
+        let found = store
+            .get(&object_store::path::Path::from(path))
+            .await
+            .map_err(js_err)?;
+        Ok(found.bytes().await.map_err(js_err)?.to_vec())
+    }
     /// Every file in the snapshot, in order: a JSON array of
     /// `[path, length, first]`, where `first` is the number of the file's
     /// first block among all the snapshot's blocks (see [`Engine::have`]).
@@ -379,7 +413,7 @@ impl Engine {
         });
         let blocks = self.session.layout().map_or(0, |l| l.pieces);
         let counts = self.counts.lock().unwrap();
-        let link = self.swarm.as_ref().and_then(|s| s.stats());
+        let link = self.swarm.borrow().as_ref().and_then(|s| s.stats());
         format!(
             r#"{{"peers":{peers},"held":{held},"inMemory":{memory},"blocks":{blocks},"fromPeers":{},"fromHttp":{},"fromCache":{},"lost":{},"served":{},"cache":{},"link":{}}}"#,
             counts.from_peers,
@@ -449,6 +483,158 @@ impl Engine {
             .map_err(js_err)?;
         writer.finish().map_err(js_err)?;
         String::from_utf8(writer.into_inner()).map_err(js_err)
+    }
+}
+
+/// For Rust built on this crate into the same module; not part of the JS
+/// face.
+impl Engine {
+    /// The context the snapshot's store is registered in, under [`ROOT`].
+    pub fn context(&self) -> &SessionContext {
+        &self.ctx
+    }
+
+    /// Opens the snapshot `id` over `mirrors` (none: from peers alone).
+    /// `given` is its manifest, if the caller has it.
+    async fn start(
+        id: Hash,
+        mirrors: Vec<Arc<dyn RangeSource>>,
+        given: Option<Vec<u8>>,
+        trackers: Vec<String>,
+        options: &JsValue,
+    ) -> Result<Engine, JsError> {
+        let mut peer_id = *b"-PQ0001-000000000000";
+        getrandom::fill(&mut peer_id[8..]).map_err(js_err)?;
+        let (transport, handle) = peers::Swarm::transport();
+        let option = |key: &str| option(options, key);
+        let store = match option("cache") {
+            Some(off) if off.is_falsy() => None,
+            name => {
+                let name = name.and_then(|n| n.as_string());
+                cache::Store::open(name.as_deref().unwrap_or("peerquet"))
+                    .await
+                    .ok()
+            }
+        };
+        let mut config = Config::new(peer_id);
+        config.cache = store.as_ref().map(|_| MEMORY);
+        let node = Node::new(id, config);
+        let info_hash = node.info_hash();
+        let session = match &store {
+            Some(store) => Session::with_cache(node, Box::new(transport), store.cache()),
+            None => Session::new(node, Box::new(transport)),
+        };
+        if let Some(store) = &store {
+            store.attach(&session);
+        }
+        // A manifest from the cache is checked against the id like any other.
+        let stored = match (&given, &store) {
+            (None, Some(store)) => store.manifest(&id).await,
+            _ => None,
+        };
+        let from_cache = stored.is_some();
+        let kept = given
+            .or(stored)
+            .filter(|encoded| session.set_manifest(encoded.clone()).is_ok());
+        let counts: Arc<Mutex<Counts>> = Arc::default();
+        let on_block = Callback::default();
+        let layout_cell: Arc<OnceLock<Arc<Layout>>> = Arc::default();
+        watch(
+            &session,
+            counts.clone(),
+            on_block.clone(),
+            layout_cell.clone(),
+        );
+        // Peers are looked for from the start unless `peers` is false;
+        // `connect` starts it later.
+        let link = Link {
+            handle,
+            trackers,
+            info_hash,
+            peer_id,
+            ice: Js(option("iceServers").unwrap_or(JsValue::UNDEFINED)),
+        };
+        let waiting = option("peers").is_some_and(|peers| peers.is_falsy());
+        let swarm = (!waiting && !link.trackers.is_empty()).then(|| link.start(&session));
+
+        let source = match mirrors.is_empty() {
+            false => {
+                let fetch = Arc::new(FallbackSource::new(mirrors));
+                let http = match &kept {
+                    Some(encoded) => {
+                        VerifiedSource::with_manifest(fetch, id, encoded.clone().into())
+                    }
+                    None => VerifiedSource::open(fetch, id).await,
+                };
+                SwarmSource::with_http(session.clone(), Arc::new(http.map_err(js_err)?))
+                    .map_err(js_err)?
+            }
+            true => {
+                if swarm.is_none() && kept.is_none() {
+                    return Err(JsError::new(
+                        "only peers have this snapshot, and peers are off",
+                    ));
+                }
+                session.ready().await.map_err(js_err)?;
+                SwarmSource::new(session.clone())
+            }
+        };
+        let layout = session.layout().expect("the manifest is known by now");
+        let _ = layout_cell.set(layout.clone());
+        if let Some(store) = &store {
+            if !(from_cache && kept.is_some())
+                && let Some(encoded) = session.with(|node| node.manifest().cloned())
+            {
+                store.put_manifest(&id, &encoded).await;
+            }
+            session.cached(&store.held().await);
+        }
+        let files = layout
+            .files
+            .iter()
+            .map(|f| (f.path.clone(), f.length, f.first))
+            .collect();
+        let on_read = Callback::default();
+        let observer = on_read.clone();
+        let ranges = RangeStore::new(Arc::new(source)).with_observer(Arc::new(move |e| {
+            let listeners = listeners(&observer);
+            if listeners.is_empty() {
+                return;
+            }
+            let args = js_sys::Array::of4(
+                &JsValue::from_str(&e.path),
+                &JsValue::from_f64(e.range.start as f64),
+                &JsValue::from_f64(e.range.end as f64),
+                &JsValue::from_f64(e.file_len as f64),
+            );
+            for f in listeners {
+                let _ = f.apply(&JsValue::NULL, &args);
+            }
+        }));
+        // No threads and no disk in a browser tab.
+        let runtime = RuntimeEnvBuilder::new()
+            .with_disk_manager_builder(
+                DiskManagerBuilder::default().with_mode(DiskManagerMode::Disabled),
+            )
+            .build_arc()
+            .map_err(js_err)?;
+        let ctx = SessionContext::new_with_config_rt(
+            SessionConfig::new().with_target_partitions(1),
+            runtime,
+        );
+        ctx.register_object_store(&url::Url::parse(ROOT).unwrap(), Arc::new(ranges));
+        Ok(Engine {
+            id,
+            ctx,
+            on_read,
+            on_block,
+            files,
+            session,
+            counts,
+            swarm: RefCell::new(swarm),
+            link,
+            store,
+        })
     }
 }
 

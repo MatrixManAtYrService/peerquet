@@ -34,6 +34,10 @@ const OFFER_LIFE: Duration = Duration::from_secs(30);
 const FEW_PEERS: usize = 3;
 const EAGER_INTERVAL: Duration = Duration::from_secs(15);
 /// The largest message put on a data channel; the far end reads a stream.
+/// How long a closed connection is kept to finish saying so.
+const CLOSE_LIFE: Duration = Duration::from_secs(2);
+/// How long leaving may take.
+const LEAVE_LIFE: Duration = Duration::from_millis(500);
 const CHUNK: usize = 64 * 1024;
 
 #[derive(Debug, Clone)]
@@ -117,6 +121,8 @@ struct Link {
     sockets: Vec<Arc<UdpSocket>>,
     candidates: Vec<Candidate>,
     conns: HashMap<PeerKey, Conn>,
+    /// Connections this side has closed, kept until their goodbye is sent.
+    closing: Vec<(Rtc, Instant)>,
     offers: HashMap<String, Offer>,
     next_key: PeerKey,
     to_trackers: Vec<mpsc::UnboundedSender<String>>,
@@ -216,7 +222,8 @@ impl Link {
             let Some((offer, pending)) = api.apply() else {
                 continue;
             };
-            let mut id = [0u8; 20];
+            // Twenty characters: libtorrent takes an offer with no other.
+            let mut id = [0u8; 10];
             if getrandom::fill(&mut id).is_err() {
                 continue;
             }
@@ -363,8 +370,8 @@ impl Link {
                     }
                     // The session already knows; don't tell it.
                     Outgoing::Close(key) => {
-                        if let Some(mut conn) = self.conns.remove(&key) {
-                            conn.rtc.disconnect();
+                        if let Some(conn) = self.conns.remove(&key) {
+                            self.hang_up(conn.rtc, now);
                         }
                     }
                 }
@@ -450,7 +457,65 @@ impl Link {
         }
         self.offers
             .retain(|_, offer| now.duration_since(offer.made) < OFFER_LIFE);
+        self.drain(now);
         deadline
+    }
+
+    /// Closes a connection so that the peer knows it: a connection merely
+    /// dropped looks to the other end like one still open, and a peer that
+    /// is slow to notice may refuse this address another.
+    fn hang_up(&mut self, mut rtc: Rtc, now: Instant) {
+        if rtc.close().is_ok() {
+            self.closing.push((rtc, now));
+        }
+    }
+
+    /// Sends what closed connections still have to say.
+    fn drain(&mut self, now: Instant) {
+        for (rtc, _) in &mut self.closing {
+            let _ = rtc.handle_input(Input::Timeout(now));
+            while rtc.is_alive() {
+                match rtc.poll_output() {
+                    Ok(Output::Transmit(transmit)) => {
+                        let socket = self
+                            .sockets
+                            .iter()
+                            .find(|s| s.local_addr().ok() == Some(transmit.source));
+                        if let Some(socket) = socket {
+                            let _ = socket.try_send_to(&transmit.contents, transmit.destination);
+                        }
+                    }
+                    Ok(Output::Event(_)) => {}
+                    Ok(Output::Timeout(_)) => break,
+                    Err(_) => rtc.disconnect(),
+                }
+            }
+        }
+        self.closing
+            .retain(|(rtc, since)| rtc.is_alive() && now.duration_since(*since) < CLOSE_LIFE);
+    }
+
+    /// Leaves the swarm: the trackers are told, and every peer sees its
+    /// connection close.
+    async fn leave(&mut self) {
+        for tracker in 0..self.to_trackers.len() {
+            self.say(tracker, json!({ "event": "stopped" }));
+        }
+        // Each tracker's task sends what is queued for it and ends.
+        self.to_trackers.clear();
+        self.offers.clear();
+        let began = Instant::now();
+        for (key, conn) in std::mem::take(&mut self.conns) {
+            self.hang_up(conn.rtc, began);
+            if conn.open {
+                self.session.closed(key);
+            }
+        }
+        while !self.closing.is_empty() && began.elapsed() < LEAVE_LIFE {
+            self.drain(Instant::now());
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
     fn tick(&mut self) {
@@ -479,7 +544,10 @@ enum Report {
 /// resolves to a closure that is run on the task, with nothing locked.
 pub type Chore = Box<dyn FnOnce() + Send>;
 
-/// Runs a session's link to its peers until the task is dropped. `chores`
+/// Runs a session's link to its peers until every sender of `chores` is
+/// dropped, and then leaves the swarm in good order before returning: so
+/// hold a sender for as long as the link should run, and drop it rather
+/// than the task to stop. `chores`
 /// lets other tasks have work done in step with the link (the seeder's disk
 /// reads answer through it).
 pub async fn run(
@@ -537,6 +605,7 @@ pub async fn run(
         sockets,
         candidates,
         conns: HashMap::new(),
+        closing: Vec::new(),
         offers: HashMap::new(),
         next_key: 1,
         to_trackers,
@@ -552,7 +621,14 @@ pub async fn run(
                 FromTracker::Up(tracker) => link.announce(tracker),
                 FromTracker::Message(tracker, message) => link.on_tracker(tracker, message),
             },
-            Some(chore) = chores.recv() => chore(),
+            chore = chores.recv() => match chore {
+                Some(chore) => chore(),
+                // Nobody holds the other end any more: time to go.
+                None => {
+                    link.leave().await;
+                    return Ok(());
+                }
+            },
             _ = tokio::time::sleep_until(deadline.into()) => link.tick(),
         }
     }
