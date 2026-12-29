@@ -4,6 +4,10 @@
 //! observer as a path and a byte range, which is what a page needs to show
 //! what a query touched.
 
+pub mod fallback;
+pub mod swarm;
+pub mod verified;
+
 use std::collections::HashMap;
 use std::fmt;
 use std::ops::Range;

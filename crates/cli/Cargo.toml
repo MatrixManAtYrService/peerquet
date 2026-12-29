@@ -5,13 +5,32 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[lib]
+name = "peerquet_cli"
+path = "src/lib.rs"
+
 [[bin]]
 name = "peerquet"
 path = "src/main.rs"
 
 [dependencies]
+peerquet-core.workspace = true
+peerquet-store.workspace = true
 anyhow.workspace = true
-axum = "0.8"
+sha2.workspace = true
+axum = { version = "0.8", features = ["ws"] }
+futures.workspace = true
+getrandom = "0.3"
+serde_json = "1"
 clap = { version = "4", features = ["derive", "env"] }
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "sync", "time"] }
 tower-http = { version = "0.6", features = ["fs"] }
+peerquet-swarm.workspace = true
+bytes.workspace = true
+# WebRTC with no I/O of its own. Its crypto is Rust but for making the DTLS
+# certificate, which (through dimpl's rcgen) builds aws-lc: a C compiler is
+# needed, as it is for ring under the tracker client's TLS.
+str0m = { version = "0.26", default-features = false, features = ["rust-crypto"] }
+tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
+
+[dev-dependencies]

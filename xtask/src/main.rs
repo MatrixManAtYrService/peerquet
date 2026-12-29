@@ -3,7 +3,7 @@
 //!
 //!   dist       build the browser bundle into dist/
 //!   fixtures   write the sample Parquet file into fixtures/
-//!   dev        dist + fixtures, then serve both at http://127.0.0.1:8787/
+//!   dev        dist + fixtures + their manifest and pointer, then serve both at http://127.0.0.1:8787/
 //!   check      formatting, lints and tests
 
 use std::path::{Path, PathBuf};
@@ -100,6 +100,20 @@ fn dev() -> Result<()> {
     if !root().join("fixtures/events.parquet").exists() {
         fixtures()?;
     }
+    let cli = ["run", "--package", "peerquet-cli", "--"];
+    cargo(&[&cli[..], &["manifest", "fixtures"]].concat())?;
+    // Addresses relative to the pointer, so the page works on any port.
+    let pointer = [
+        "pointer",
+        "fixtures",
+        "--base",
+        "data/",
+        "--tracker",
+        "tracker",
+        "--out",
+        "dist/pointer.json",
+    ];
+    cargo(&[&cli[..], &pointer[..]].concat())?;
     cargo(&[
         "run",
         "--package",

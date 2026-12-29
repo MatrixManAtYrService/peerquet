@@ -1,27 +1,76 @@
 <!doctype html>
 <meta charset="utf-8">
+<meta name="color-scheme" content="light dark">
 <title>peerquet</title>
 <style>
-  body { font: 14px/1.4 system-ui, sans-serif; max-width: 60rem; margin: 2rem auto; padding: 0 1rem; }
+  body { font: 14px/1.4 system-ui, sans-serif; max-width: 60rem; margin: 2rem auto; padding: 0 250px 0 1rem; }
   textarea { width: 100%; height: 6rem; font: 13px ui-monospace, monospace; box-sizing: border-box; }
-  #file { position: relative; height: 18px; background: #ddd; margin: .5rem 0; }
+  #file { position: relative; height: 18px; background: #8884; margin: .5rem 0; }
   #file i { position: absolute; top: 0; bottom: 0; background: #2a7; min-width: 1px; }
   table { border-collapse: collapse; margin-top: 1rem; }
-  td, th { border: 1px solid #ccc; padding: 2px 8px; text-align: right; }
-  #status { color: #555; }
+  td, th { border: 1px solid #8888; padding: 2px 8px; text-align: right; }
+  #status { opacity: .7; }
 </style>
 <h1>peerquet</h1>
-<p>DataFusion in the browser, reading <code>data/events.parquet</code> by byte range.</p>
+<p>DataFusion in the browser, reading <code>events.parquet</code> by byte range and checking every block against the snapshot's manifest.
+  <span id="mode"></span></p>
 <textarea id="sql">select tid, min(seeders) lo, max(seeders) hi, count(*) n
 from events where tid between 500 and 502 group by tid order by tid</textarea>
 <p><button id="run" disabled>Run</button> <span id="status">Loading the engine…</span></p>
 <div id="file" title="The file, start to end; green is what has been read."></div>
+<p id="swarm" style="opacity:.7"></p>
+<p id="pointer" style="opacity:.7"></p>
 <div id="out"></div>
 <script type="module">
-  import init, { Engine } from './pkg/peerquet.js';
+  import init, { Engine, readPointer } from './pkg/peerquet.js';
+  import { boot } from './boot.js';
+  import { attachPane } from './pane.js';
   const $ = id => document.getElementById(id);
   await init({ module_or_path: new URL('./pkg/peerquet_bg.wasm', import.meta.url) });
-  const engine = new Engine(new URL('data/', location.href).href);
+  const params = new URLSearchParams(location.search);
+  // The pointer says which snapshot is current and where to look for it. A
+  // real page names pointers somewhere the data's hosts don't control (a git
+  // repository's raw URLs) or gives a key; here the dev server has one.
+  // ?pointer=<url>[,<url>...] and ?key=<public key> override.
+  let found;
+  try {
+    found = await boot(readPointer, {
+      pointers: (params.get('pointer') || 'pointer.json').split(','),
+      key: params.get('key') || undefined,
+    });
+  } catch (e) { $('status').textContent = 'Error: ' + e.message; window.result = { error: e.message }; throw e; }
+  window.found = found;
+  // ?peers=only: no HTTP for the data at all, just whoever else has this page open.
+  // ?peers=off: HTTP only.
+  const peers = params.get('peers') || 'share';
+  const options = { id: params.get('id') || found.id, iceServers: found.iceServers };
+  if (peers !== 'only') options.bases = found.bases;
+  if (peers !== 'off') options.trackers = params.get('tracker') ? [params.get('tracker')] : found.trackers;
+  // ?cache=off: keep blocks in memory only. Otherwise they survive a reload.
+  if (params.get('cache') === 'off') options.cache = false;
+  $('mode').innerHTML = {
+    only: 'This tab reads <b>from peers only</b>: other tabs with this page open.',
+    off: 'This tab reads over HTTP and talks to no peers. ',
+    share: 'This tab reads over HTTP and shares what it has read with peers (open another tab with <a href="?peers=only">?peers=only</a>).',
+  }[peers] || '';
+  if (peers === 'only') $('status').textContent = 'Waiting for a peer with the manifest…';
+  let engine;
+  try { engine = await Engine.open(options); }
+  catch (e) { $('status').textContent = 'Error: ' + e.message; window.result = { error: e.message }; throw e; }
+  window.engine = engine;
+  $('pointer').textContent = `Snapshot ${found.id.slice(0, 12)}… (seq ${found.seq}), from ` +
+    (found.from === 'memory' ? 'the pointer this browser remembered; none could be fetched.' : found.from);
+  // The map of the whole snapshot, at the right edge (?pane=shut to start collapsed).
+  window.pane = attachPane(engine, { open: params.get('pane') !== 'shut' });
+  const showSwarm = () => {
+    const s = window.stats = JSON.parse(engine.stats());
+    $('swarm').textContent = `Holding ${s.held} of ${s.blocks} blocks` +
+      (s.cache ? `, ${s.inMemory} of them in memory` : ' in memory only') +
+      ` (${s.fromHttp} over HTTP, ${s.fromPeers} from peers, ${s.fromCache} read back from this browser's storage); ` +
+      (s.link ? `${s.peers} peers, ${s.served} blocks sent to them; tracker ${s.link.tracker ? 'connected' : 'not connected'}.` : 'no peers.');
+  };
+  setInterval(showSwarm, 500);
+  window.files = JSON.parse(engine.files());
   let bytes = 0, reads = 0, fileLen = 0;
   engine.onRead((path, start, end, len) => {
     bytes += end - start; reads++; fileLen = len;

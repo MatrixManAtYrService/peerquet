@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/core", "crates/store", "crates/web", "crates/cli", "xtask"]
+members = ["crates/core", "crates/swarm", "crates/store", "crates/web", "crates/cli", "xtask"]
 
 [workspace.package]
 version = "0.1.0"
@@ -10,6 +10,7 @@ license = "MIT OR Apache-2.0"
 [workspace.dependencies]
 peerquet-core = { path = "crates/core" }
 peerquet-store = { path = "crates/store" }
+peerquet-swarm = { path = "crates/swarm" }
 anyhow = "1"
 async-trait = "0.1"
 bytes = "1"
@@ -22,6 +23,10 @@ parquet = { version = "60", default-features = false, features = ["zstd", "snap"
 object_store = { version = "0.14", default-features = false }
 sha2 = "0.10"
 tokio = { version = "1", default-features = false }
+
+# Tests hash megabytes; unoptimized SHA-256 makes them crawl.
+[profile.dev.package.sha2]
+opt-level = 3
 
 [profile.release]
 opt-level = "s"

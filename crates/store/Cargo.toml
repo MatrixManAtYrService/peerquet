@@ -6,6 +6,8 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+peerquet-core.workspace = true
+peerquet-swarm.workspace = true
 async-trait.workspace = true
 bytes.workspace = true
 chrono.workspace = true
