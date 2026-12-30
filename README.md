@@ -4,6 +4,14 @@ SQL over Parquet files in the browser, fetched lazily by byte range from HTTP mi
 
 Every 16 KiB block is verified against a BitTorrent v2 (BEP 52) manifest before DataFusion ever sees a byte, and everything a browser reads is cached in IndexedDB and offered to other peers.
 
+## What is here
+
+- **Building a page over peerquet?** Start in [`ui/`](ui/README.md): the link a page is given, the peers switch, typed reads, and a `<peerquet-ui>` element showing the swarm. Its release carries the engine, so the app needs no Rust.
+- **Publishing or seeding data?** The `peerquet` command, [below](#publishing-and-cli).
+- **Working on the engine?** `crates/`: the verified store, the swarm, the wasm module and the command.
+
+Each release has `peerquet-ui-<version>.tar.gz` (the scripts with the engine) and `peerquet-<version>-<system>.tar.gz` (the command). With Nix, the flake's packages are `cli` (also `default`), `engine`, `ui`, `ui-js` and `ui-tarball`.
+
 ## How it works
 
 1. **Content-addressed snapshots (BEP 52):** `peerquet manifest <dir>` hashes every file into a SHA-256 Merkle tree of 16 KiB blocks and writes a standard BitTorrent v2 `info` dictionary to `.peerquet/manifest` (plus per-file leaf hashes under `.peerquet/hashes/` and a `.torrent` file). The SHA-256 of the manifest is the snapshot's `id`.

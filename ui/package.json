@@ -1,0 +1,10 @@
+{
+  "name": "peerquet-ui",
+  "version": "0.1.0",
+  "description": "The parts every page over peerquet needs: the link, the peers switch, typed data access, and panes that show what the swarm is doing",
+  "type": "module",
+  "license": "MIT OR Apache-2.0",
+  "exports": { ".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" } },
+  "files": ["dist"],
+  "scripts": { "build": "tsc", "check": "tsc --noEmit" }
+}

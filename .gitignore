@@ -1,5 +1,7 @@
 /target
 /dist
-/result
+/result*
 /fixtures
 /.direnv
+/ui/dist
+/ui/node_modules

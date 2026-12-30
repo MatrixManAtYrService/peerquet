@@ -1,0 +1,87 @@
+# Checks every push and pull request. On a tag (v0.1.0) it also builds what a
+# release carries and attaches it to a GitHub release of that name:
+#   peerquet-ui-<version>.tar.gz          ui/'s scripts with the engine, for a page
+#   peerquet-<version>-<system>.tar.gz    the `peerquet` command
+name: ci
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: cachix/install-nix-action@v31
+      - name: ui/ compiles
+        run: nix build -L .#ui-js
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'flake.lock', 'rust-toolchain.toml') }}
+          restore-keys: cargo-${{ runner.os }}-
+      - name: Formatting, lints and tests
+        run: nix develop -c cargo xtask check
+
+  # The scripts and the engine, by the flake: the same folder a Nix user gets
+  # from packages.<system>.ui.
+  ui:
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: cachix/install-nix-action@v31
+      - name: The tag is the version in Cargo.toml and ui/package.json
+        run: |
+          version="$(nix eval --raw .#packages.x86_64-linux.ui-js.version)"
+          test "v$version" = "$GITHUB_REF_NAME"
+          test "$(jq -r .version ui/package.json)" = "$version"
+      - run: |
+          nix build -L .#ui-tarball
+          cp result "peerquet-ui-${GITHUB_REF_NAME#v}.tar.gz"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ui
+          path: peerquet-ui-*.tar.gz
+
+  # The command, by the runner's own rustup (which reads rust-toolchain.toml)
+  # rather than by Nix: a binary Nix builds looks for its libraries in the
+  # Nix store, and so runs only where Nix is.
+  cli:
+    if: startsWith(github.ref, 'refs/tags/v')
+    strategy:
+      matrix:
+        include:
+          - { runner: ubuntu-latest, system: x86_64-linux }
+          - { runner: macos-latest, system: aarch64-darwin }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo build --release --package peerquet-cli
+      - run: tar -czf "peerquet-${GITHUB_REF_NAME#v}-${{ matrix.system }}.tar.gz" -C target/release peerquet
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cli-${{ matrix.system }}
+          path: peerquet-*.tar.gz
+
+  release:
+    needs: [check, ui, cli]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" *.tar.gz --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes
