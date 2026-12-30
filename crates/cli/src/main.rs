@@ -127,6 +127,11 @@ enum Cmd {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // For wss: trackers. An error means one is installed already. ring is
+    // deprecated for want of post-quantum key exchange, which a tracker
+    // connection can do without; the other backend needs a C toolchain.
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
     match Cli::parse().command {
         Cmd::Manifest { dir, name, list } => {
             let published = peerquet_cli::publish::publish(&dir, name)?;

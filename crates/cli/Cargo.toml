@@ -31,6 +31,9 @@ bytes.workspace = true
 # certificate, which (through dimpl's rcgen) builds aws-lc: a C compiler is
 # needed, as it is for ring under the tracker client's TLS.
 str0m = { version = "0.26", default-features = false, features = ["rust-crypto"] }
+# tokio-tungstenite turns on neither of rustls's crypto backends, and without
+# one a wss: tracker can't be reached. main installs this one.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
 
 [dev-dependencies]

@@ -3030,6 +3030,7 @@ dependencies = [
  "peerquet-core",
  "peerquet-store",
  "peerquet-swarm",
+ "rustls",
  "serde_json",
  "sha2 0.10.9",
  "str0m",
@@ -3504,6 +3505,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4f50569e424c72a5b49c9f321ca3ecde65f8eb362d4e4c97d651575eb6bec11f"
 dependencies = [
  "once_cell",
+ "ring",
  "rustls-pki-types",
  "rustls-webpki",
  "subtle",
