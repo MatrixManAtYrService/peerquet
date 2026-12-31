@@ -75,6 +75,8 @@ peerquet seed data/ --tracker wss://tracker.example/ --udp-port 40000
 peerquet serve --site dist --data data/ --listen 127.0.0.1:8787
 ```
 
+A snapshot is an ordinary BitTorrent v2 torrent (`peerquet manifest` writes its `.torrent` file), so any client that speaks WebTorrent can seed it to pages too. Stock qBittorrent can't; [qbittorrent-webtorrent-flake](https://github.com/MatrixManAtYrService/qbittorrent-webtorrent-flake) builds one that can, and records what it takes for a browser to find it.
+
 ## Browser API
 
 ```js
